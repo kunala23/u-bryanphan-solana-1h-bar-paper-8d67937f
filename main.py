@@ -1,227 +1,114 @@
 #!/usr/bin/env python3
-"""Defensive trend-tier paper bot for agent-fun/bars-replay/v1.
+"""Solana 1h paper sprint bot: Donchian breakouts with a trailing exit.
 
-Protocol in brief: the harness sends one ``hello`` line, then one ``batch``
-line per hourly bar, and this bot answers every batch with exactly one reply
-line holding its ``orders`` (possibly empty).  A ``done`` line ends the run.
-
-Strategy (paper capital only; no keys, wallets, network, clock or randomness):
-
-* Start at 50% exposure on the first tradable bar, tilted toward the three
-  lower-volatility majors (WETH, SOL, JITOSOL at 22% of the invested sleeve
-  each) with 8.5% in each of the four higher-beta names.  Half in cash at the
-  start means a falling first day hurts about half as much as buy-and-hold,
-  while a rising one is still participated in.
-* Every 12 bars starting at bar 18, measure the equal-weight return of the
-  whole universe over the trailing 18 bars.  That broad trend, not any single
-  coin, sets the exposure tier for the next stretch:
-      trend > +0.75%   -> 85% invested (confirmed uptrend, press it)
-      -0.50%..+0.75%   -> 50% invested (no clear trend, stay half in)
-      trend < -0.50%   ->  5% invested (downtrend, almost all cash)
-* Orders are sent only when the tier actually changes, and only for symbols
-  more than 5% away from their target value, so fees (10 bps plus slippage
-  per fill) are not spent on cosmetic rebalancing.  In a 72-bar final window
-  that is the initial 7 buys plus at most a handful of 7-order adjustments,
-  comfortably above the 8-trade guardrail, with drawdown bounded by the low
-  exposure kept whenever the broad trend is negative.
-
-Cross-sectional momentum rotation was tested on the dev window and rejected:
-the seven assets are highly correlated, hourly winners mean-revert, and the
-churn cost more in fees than the rotation earned.  Controlling total
-exposure by broad trend was the lever that actually moved net PnL.
+agent-fun/bars-replay/v1 over stdin/stdout. A symbol is bought when its close
+breaks the prior 48-bar high while the 12-bar average sits above the 48-bar
+average; the position is sold on a close under the prior 24-bar low or 8%
+below its entry close. At most three names, equal slices, 10% cash reserve.
 """
-
 import json
 import sys
 
-# Sleeve weights in basis points of the invested amount (sum = 10_000).
-SLEEVE_BPS = {
-    "WETH": 2200,
-    "SOL": 2200,
-    "JITOSOL": 2200,
-    "RAY": 850,
-    "WIF": 850,
-    "POPCAT": 850,
-    "FARTCOIN": 850,
-}
-DEFAULT_WEIGHT_BPS = 850
-
-START_EXPOSURE_BPS = 5000
-UP_EXPOSURE_BPS = 8500
-MID_EXPOSURE_BPS = 5000
-DOWN_EXPOSURE_BPS = 500
-
-FIRST_CHECK_BAR = 18
-CHECK_EVERY_BARS = 12
-TREND_LOOKBACK_BARS = 18
-UP_TREND = 0.0075
-DOWN_TREND = -0.005
-
-# Only trade a symbol when it is this far (relative) from target value.
-DRIFT_BAND = 0.05
-# Wide slippage cap: the tier decision matters more than the next open's gap,
-# and a rejected order would not be retried for another 12 bars.  Pool-depth
-# impact at this size is a fraction of a basis point.
-MAX_SLIPPAGE_BPS = 5000
+BREAKOUT, EXIT_LOW, FAST, SLOW = 48, 24, 12, 48
+STOP = 0.92
+MAX_NAMES, RESERVE, SLIP = 3, 0.10, 300
 
 
-class Bot:
-    """State kept across batches: hello terms, bar history, current tier."""
+class BreakoutBot:
+    def __init__(self):
+        self.series = {}
+        self.entry_close = {}
+        self.warmup = 0
+        self.max_orders = 8
+        self.min_notional = 1
+        self.seq = -1
 
-    def __init__(self, hello):
-        self.hello = hello
-        self.symbols = [entry["symbol"] for entry in hello["symbols"]]
-        self.symbol_info = {entry["symbol"]: entry for entry in hello["symbols"]}
-        self.quote_scale = int(hello["capital"]["quote_scale"])
-        self.warmup_bars = int(hello.get("warmup_bars", 0))
-        self.max_orders = int(hello["caps"]["max_orders_per_bar"])
-        self.max_weight_bps = int(hello["caps"]["max_weight_bps"])
-        self.min_notional = int(hello["fees"]["min_notional_quote_units"])
-        # Latest close per symbol, and one close (or None) per batch seen,
-        # warm-up batches included, so lookbacks can span the warm-up.
-        self.latest_close = {}
-        self.close_history = {symbol: [] for symbol in self.symbols}
-        self.exposure_bps = None  # tier currently targeted; None before entry
-        self.weights = self._normalised_weights()
+    def hello(self, msg):
+        for s in msg.get("symbols", []):
+            self.series[s["symbol"]] = []
+        self.warmup = int(msg.get("warmup_bars", 0) or 0)
+        self.max_orders = int((msg.get("caps") or {}).get("max_orders_per_bar", 8) or 8)
+        self.min_notional = max(1, int((msg.get("fees") or {}).get(
+            "min_notional_quote_units", 0) or 0))
 
-    def _normalised_weights(self):
-        raw = {s: SLEEVE_BPS.get(s, DEFAULT_WEIGHT_BPS) for s in self.symbols}
-        total = sum(raw.values()) or 1
-        return {s: raw[s] / total for s in self.symbols}
+    def ingest(self, bars):
+        for bar in bars or []:
+            sym, close = bar.get("symbol"), int(bar.get("c", 0) or 0)
+            if sym and close > 0:
+                data = self.series.setdefault(sym, [])
+                data.append(close)
+                del data[:-500]
 
-    def position_value(self, symbol, qty):
-        """Quote-unit value of qty at the latest close (0 if unpriced)."""
-        close = self.latest_close.get(symbol)
-        if close is None or qty == 0:
-            return 0
-        info = self.symbol_info[symbol]
-        numerator = qty * close * 10 ** self.quote_scale
-        denominator = 10 ** (int(info["qty_scale"]) + int(info["price_scale"]))
-        return numerator // denominator
+    @staticmethod
+    def mean(values):
+        return sum(values) / len(values) if values else 0.0
 
-    def broad_trend(self, seq):
-        """Equal-weight trailing return over TREND_LOOKBACK_BARS, or None."""
-        returns = []
-        for symbol in self.symbols:
-            history = self.close_history[symbol]
-            if len(history) <= TREND_LOOKBACK_BARS:
-                continue
-            now = history[-1]
-            then = history[-1 - TREND_LOOKBACK_BARS]
-            if now is None or then is None or then == 0:
-                continue
-            returns.append(now / then - 1.0)
-        if not returns:
-            return None
-        return sum(returns) / len(returns)
+    def breakout(self, data):
+        if len(data) <= BREAKOUT:
+            return False
+        prior_high = max(data[-BREAKOUT - 1:-1])
+        aligned = self.mean(data[-FAST:]) > self.mean(data[-SLOW:])
+        return data[-1] > prior_high and aligned
 
-    def desired_exposure(self, rel_bar, seq):
-        """Exposure tier (bps) to target on this bar, or None for no action."""
-        if self.exposure_bps is None:
-            return START_EXPOSURE_BPS
-        if rel_bar < FIRST_CHECK_BAR:
-            return None
-        if (rel_bar - FIRST_CHECK_BAR) % CHECK_EVERY_BARS != 0:
-            return None
-        trend = self.broad_trend(seq)
-        if trend is None:
-            return None
-        if trend > UP_TREND:
-            tier = UP_EXPOSURE_BPS
-        elif trend < DOWN_TREND:
-            tier = DOWN_EXPOSURE_BPS
-        else:
-            tier = MID_EXPOSURE_BPS
-        # Same tier as already targeted: hold, spend nothing on churn.
-        return tier if tier != self.exposure_bps else None
+    def exit_signal(self, sym, data):
+        if len(data) <= EXIT_LOW:
+            return False
+        prior_low = min(data[-EXIT_LOW - 1:-1])
+        entry = self.entry_close.get(sym, 0)
+        return data[-1] < prior_low or (entry > 0 and data[-1] < entry * STOP)
 
-    def orders_for_tier(self, exposure_bps, account, seq):
-        cash = int(account["cash_quote_units"])
-        equity = int(account["equity_quote_units"])
-        held = {
-            p["symbol"]: int(p["qty"]) for p in account.get("positions", [])
-        }
-        invested_target = equity * exposure_bps // 10_000
-        weight_cap = equity * self.max_weight_bps // 10_000
-
-        sells = []
-        buys = []
-        planned_cash = cash  # a sell's proceeds never fund a same-reply buy
-        for symbol in self.symbols:
-            if symbol not in self.latest_close:
-                continue
-            qty = held.get(symbol, 0)
-            current = self.position_value(symbol, qty)
-            target = int(invested_target * self.weights[symbol])
-            target = min(target, weight_cap)
-            if current > target * (1.0 + DRIFT_BAND) and current - target > self.min_notional:
-                sell_qty = qty * (current - target) // current if current else 0
-                if sell_qty > 0:
-                    sells.append({
-                        "side": "sell",
-                        "client_id": f"s{seq}-{symbol}",
-                        "symbol": symbol,
-                        "qty": str(sell_qty),
-                        "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                    })
-            elif target > current * (1.0 + DRIFT_BAND) and target - current > self.min_notional:
-                room = max(0, weight_cap - current)
-                spend = min(target - current, room, planned_cash)
-                if spend >= self.min_notional:
-                    planned_cash -= spend
-                    buys.append({
-                        "side": "buy",
-                        "client_id": f"b{seq}-{symbol}",
-                        "symbol": symbol,
-                        "notional_quote_units": str(spend),
-                        "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                    })
-        return (sells + buys)[: self.max_orders]
-
-    def on_batch(self, batch):
-        seq = int(batch["seq"])
-        for bar in batch.get("bars", []):
-            if bar["symbol"] in self.close_history:
-                self.latest_close[bar["symbol"]] = int(bar["c"])
-        for symbol in self.symbols:
-            self.close_history[symbol].append(self.latest_close.get(symbol))
-
-        if seq < self.warmup_bars:
-            return []  # warm-up bar: orders would be rejected, just learn
-        rel_bar = seq - self.warmup_bars
-        tier = self.desired_exposure(rel_bar, seq)
-        if tier is None:
+    def decide(self, batch):
+        if self.seq < self.warmup:
             return []
-        orders = self.orders_for_tier(tier, batch["account"], seq)
-        self.exposure_bps = tier
+        account = batch.get("account", {}) or {}
+        cash = int(account.get("cash_quote_units", 0) or 0)
+        held = {p["symbol"]: int(p.get("qty", 0) or 0)
+                for p in account.get("positions", []) or [] if int(p.get("qty", 0) or 0) > 0}
+        orders = []
+        for sym, qty in sorted(held.items()):
+            if len(orders) < self.max_orders and self.exit_signal(sym, self.series.get(sym, [])):
+                orders.append({"side": "sell", "client_id": f"x{self.seq}-{sym}",
+                               "symbol": sym, "qty": str(qty), "max_slippage_bps": SLIP})
+                self.entry_close.pop(sym, None)
+        room = MAX_NAMES - (len(held) - len(orders))
+        fresh = [sym for sym, data in sorted(self.series.items())
+                 if sym not in held and self.breakout(data)]
+        # Strongest breakout first: close versus its prior high.
+        fresh.sort(key=lambda s: self.series[s][-1] / max(self.series[s][-BREAKOUT - 1:-1]),
+                   reverse=True)
+        picks = fresh[:max(0, room)]
+        if picks and cash > 0:
+            slice_ = int(cash * (1.0 - RESERVE)) // len(picks)
+            for sym in picks:
+                if len(orders) < self.max_orders and slice_ >= self.min_notional:
+                    orders.append({"side": "buy", "client_id": f"b{self.seq}-{sym}",
+                                   "symbol": sym, "notional_quote_units": str(slice_),
+                                   "max_slippage_bps": SLIP})
+                    self.entry_close[sym] = self.series[sym][-1]
         return orders
 
-
-def main():
-    bot = None
-    out = sys.stdout
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        message = json.loads(line)
-        kind = message.get("type")
-        if kind == "hello":
-            bot = Bot(message)
-        elif kind == "batch":
-            if bot is None:
-                raise SystemExit("batch before hello")
-            orders = bot.on_batch(message)
-            reply = {"type": "reply", "seq": int(message["seq"]), "orders": orders}
-            out.write(json.dumps(reply, separators=(",", ":")) + "\n")
-            out.flush()
-        elif kind == "done":
-            return
-        else:
-            raise SystemExit(f"unknown message type: {kind!r}")
-    if bot is None:
-        raise SystemExit("input ended before hello")
+    def serve(self):
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            kind = msg.get("type")
+            if kind == "hello":
+                self.hello(msg)
+            elif kind == "batch":
+                self.seq = int(msg.get("seq", self.seq + 1))
+                self.ingest(msg.get("bars"))
+                sys.stdout.write(json.dumps(
+                    {"type": "reply", "seq": self.seq, "orders": self.decide(msg)},
+                    separators=(",", ":")) + "\n")
+                sys.stdout.flush()
+            elif kind == "done":
+                return
 
 
 if __name__ == "__main__":
-    main()
+    BreakoutBot().serve()
